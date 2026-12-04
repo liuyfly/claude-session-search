@@ -739,6 +739,60 @@ Claude 的回复和工具记录保持很淡（`.quaternary`）—— 后者动�
 时间解析不出来时返回 `nil`、界面上整个不渲染，而不是摆一个占位的「—」
 让人猜是什么意思。
 
+## 会话列表那一行：声明了 `lineLimit` 的反而不让步
+
+症状是条数一多，`Yesterday 10:07` 就被强制折成两行。第一反应是「`Yesterday`
+太长了，缩写一下」—— 这个反应有两处不对。
+
+**先说缩写。** 实测各段在 caption（11pt 系统字体）下的渲染宽度：
+
+| 片段 | 宽度 |
+|---|---|
+| `Yesterday 10:07` | 83.4 pt |
+| `Today 10:07` | 63.1 pt |
+| `Yday 10:07` | 56.9 pt |
+| `Dec 3 10:07` | 62.5 pt |
+| `昨天 10:07` | 53.6 pt |
+| **`5899 messages`** | **83.8 pt** |
+| `5899 msgs` | 57.2 pt |
+
+两件事立刻浮出来。一是 `Yday` 不是通用缩写 —— Apple 自己的
+`DateFormatter.doesRelativeDateFormatting` 只给全称，Mail、Finder、Slack
+都不缩这个词，生造一个要读者愣半秒的词换 26 pt 不划算。二是**真正最肥的
+那段根本不是时间**：`5899 messages` 比 `Yesterday 10:07` 还宽。所以缩写要
+缩也该先缩它，`msgs` 还是个真·通用缩写。
+
+**再说换行。** 缩完字还是会折，因为字数从来不是根因。那一行原来长这样：
+
+```swift
+HStack(spacing: 5) {
+    Text(group.projectName)
+        .lineLimit(1)
+        .truncationMode(.head)      // 整行只有它声明了约束
+    Text("·")
+    Text(When.short(group.endedAt)) // 没有 lineLimit
+    Text(L.messageCount(...))       // 没有 lineLimit
+}
+```
+
+这里有个反直觉的地方：**没声明 `lineLimit` 的 `Text` 在布局眼里更「能压」**，
+因为它可以靠换行把自己变窄。声明了 `lineLimit(1)` 的项目名反倒显得不可压缩。
+于是空间不够时 SwiftUI 挑时间和条数开刀，而本来最该截断、也最适合截断的
+项目名纹丝不动 —— 谁该让步整个反了。
+
+修法是把这些段用 `fixedSize(horizontal: true, vertical: false)` 钉死在理想
+宽度上（`unsqueezable()`），伸缩权全部交给项目名。它本就带着
+`.truncationMode(.head)`，截成「…ssion-search」正好留下最有辨识度的尾巴。
+
+不能图省事把 `fixedSize` 加在整个 `HStack` 上：那样项目名也一起钉死，
+行宽只会溢出得更厉害。
+
+**这一处没有自检断言，是有意的。** 能断言的只有像素宽度，而那取决于系统
+字体版本 —— 正是后面「断言钉错了口径，比不钉还糟」那章清理掉的那类
+环境耦合断言。字符数当代理也不行：`5899 messages` 是 13 字符、
+`Yesterday 10:07` 是 15 字符，按字符数比它「没超」，可按像素它更宽。
+一条看起来在把关、实际放得过去的断言，比没有断言更坏。这一处交给肉眼。
+
 ## 正文视图的性能
 
 打开一个长会话时最贵的一步是**文本排版**，不是查库。`--bench` 就是为了

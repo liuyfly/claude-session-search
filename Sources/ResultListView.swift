@@ -103,17 +103,20 @@ struct SessionRow: View {
                 Text("·").foregroundStyle(.quaternary)
                 Text(When.short(group.endedAt))
                     .foregroundStyle(.secondary)
+                    .unsqueezable()
                 if showPreviews {
                     Text("·").foregroundStyle(.quaternary)
                     Text(L.hitCount(group.hitCount))
                         .foregroundStyle(.blue)
                         .monospacedDigit()
+                        .unsqueezable()
                     if group.subagentHits > 0 {
                         // 这些命中在子 agent 的记录里，主会话正文里搜不到，
                         // 不标出来会让人以为高亮丢了
                         Label("\(group.subagentHits)", systemImage: "arrow.triangle.branch")
                             .foregroundStyle(.purple)
                             .monospacedDigit()
+                            .unsqueezable()
                             .help(L.subagentHitsHelp(group.subagentHits))
                     }
                 } else if group.hitCount > 0 {
@@ -121,6 +124,7 @@ struct SessionRow: View {
                     Text(L.messageCount(group.hitCount))
                         .foregroundStyle(.tertiary)
                         .monospacedDigit()
+                        .unsqueezable()
                 }
             }
             .font(.caption)
@@ -141,5 +145,23 @@ struct SessionRow: View {
             }
         }
         .padding(.vertical, 3)
+    }
+}
+
+/// 元信息行（项目 · 时间 · 条数）里**不该让步**的那些段。
+///
+/// 这一行原来只有项目名声明了 `lineLimit(1)`，时间和条数什么都没写。空间不够
+/// 时 SwiftUI 就挑它们开刀 —— 因为没声明行数限制的 `Text` 是可以换行的，在
+/// 布局眼里反而比声明了 `lineLimit(1)` 的项目名更「能压」。结果「Yesterday
+/// 10:07」被折成两行，而本来最该截断的项目名纹丝不动，谁该让步整个反了。
+///
+/// `fixedSize` 把这些段钉死在理想宽度上，伸缩权全部交给项目名 —— 它本就带着
+/// `.truncationMode(.head)`，截成「…ssion-search」正好留下最有辨识度的尾巴。
+///
+/// 注意不能图省事把 `fixedSize` 加在整个 HStack 上：那样项目名也一起钉死，
+/// 行宽只会溢出得更厉害。
+private extension View {
+    func unsqueezable() -> some View {
+        lineLimit(1).fixedSize(horizontal: true, vertical: false)
     }
 }
