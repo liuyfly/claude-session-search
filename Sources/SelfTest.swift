@@ -94,6 +94,45 @@ enum SelfTest {
         return true
     }
 
+    /// 索引到的数量，对不对得上磁盘。
+    ///
+    /// 用区间而不是等式：`lo` 是索引**开始前**数到的磁盘数，`hi` 是结束后数到的。
+    /// 这一档光索引就要四五分钟，期间磁盘只会长（jsonl 是追加写的，文件不会
+    /// 凭空消失），所以遍历到的数量必然落在这两者之间。
+    ///
+    /// 漏索引的样子是 `got < lo`，照样抓得住 —— 放宽的只是「自检自己跑的这段
+    /// 时间里新出现的东西」，那本来就不该算在索引头上。
+    nonisolated static func indexedInRange(_ got: Int, _ lo: Int, _ hi: Int) -> Bool {
+        got >= lo && got <= hi
+    }
+
+    /// 逐条核对「每一条都按顺序原样出现在文档里」。
+    ///
+    /// 不写成 `texts.filter { !doc.contains($0) }`：那是 O(条数 × 文档长度)，
+    /// 每一条都从文档开头重新扫一遍。语料涨到一万多条正文、上千万字之后，
+    /// **这一条断言能独自跑二十分钟以上** —— 而且卡住的样子和「自检有点慢」
+    /// 一模一样，不抓调用栈根本看不出它卡在哪。
+    ///
+    /// 导出物里各条本来就是按原顺序排的，所以带一个只进不退的游标，从上一条的
+    /// 结尾往后找。断言通过时总代价退回到扫一遍文档。
+    ///
+    /// 顺带把断言变强了两处：原来的写法对顺序一无所知，对重复文本也只要求
+    /// 「至少出现过一次」；这里要求第 n 条出现在第 n-1 条之后，于是
+    /// 「导出顺序和消息顺序一致」和「重复的文本各自都在」也一并钉住了。
+    ///
+    /// - Returns: 第一条找不到的（序号从 1 起，开头 40 字）；全都在就是 nil
+    nonisolated static func firstMissingInOrder(_ texts: [String],
+                                                in doc: String) -> (index: Int, text: String)? {
+        var cursor = doc.startIndex
+        for (i, t) in texts.enumerated() where !t.isEmpty {
+            guard let r = doc.range(of: t, range: cursor..<doc.endIndex) else {
+                return (i + 1, String(t.prefix(40)))
+            }
+            cursor = r.upperBound
+        }
+        return nil
+    }
+
     /// 认引号的 CSV 读取器。只给自检用 —— app 本身只写 CSV、不读。
     ///
     /// 写得朴素但规矩对：引号里的逗号和换行都是**字段内容**，连着两个引号
@@ -265,6 +304,74 @@ enum SelfTest {
         expect(!UsageAutoRefreshSetting.resolve(stored: false),
                "存了 false → 关（和「没存过」区分得开）")
         expect(UsageAutoRefreshSetting.resolve(stored: "yes"), "脏数据回落到默认开")
+
+        // ---------- 7q. 「每条都原样出现」怎么查 ----------
+        //
+        // 这条断言原来写成 `texts.filter { !doc.contains($0) }`，语料涨到
+        // 一万多条正文之后独自跑了二十分钟还没完 —— 平方级的代价，表现出来
+        // 却只是「自检好像有点慢」。换成只进不退的游标，顺带把顺序也钉住了。
+        print("\n[7q] 按顺序逐条核对")
+        let doc = "开头 AAA 中间 BBB 结尾 CCC"
+        expect(SelfTest.firstMissingInOrder(["AAA", "BBB", "CCC"], in: doc) == nil,
+               "按顺序出现 → 全找得到")
+        expect(SelfTest.firstMissingInOrder(["AAA", "ZZZ"], in: doc)?.index == 2,
+               "缺的那条被指出来（序号从 1 起）")
+        // 乱序会被判成缺失：游标已经越过去了。这是刻意的 ——
+        // 导出物就该和消息同序，顺序错了本身就是 bug。
+        expect(SelfTest.firstMissingInOrder(["CCC", "AAA"], in: doc)?.index == 2,
+               "乱序 → 判为缺失（导出顺序必须和原顺序一致）")
+        // 空串跳过，不然它会白白消耗一次匹配
+        expect(SelfTest.firstMissingInOrder(["AAA", "", "CCC"], in: doc) == nil,
+               "空串跳过")
+        // 重复文本要求各自都在，而不是「出现过就行」—— 比 contains 严
+        expect(SelfTest.firstMissingInOrder(["X", "X"], in: "X 一次") != nil,
+               "出现一次的文本要两条 → 缺（contains 会误判为通过）")
+        expect(SelfTest.firstMissingInOrder(["X", "X"], in: "X 两次 X") == nil,
+               "出现两次 → 两条都对得上")
+
+        // 索引对账的区间判据。放宽的只是自检自己跑的那几分钟里新出现的东西，
+        // 「漏索引」那一侧一点没松。
+        expect(SelfTest.indexedInRange(521, 521, 523), "正好等于开始时的磁盘数 → 过")
+        expect(SelfTest.indexedInRange(523, 521, 523), "期间新增的也都索引到了 → 过")
+        expect(SelfTest.indexedInRange(522, 521, 523), "落在区间里 → 过")
+        expect(!SelfTest.indexedInRange(520, 521, 523), "比开始时还少 → 漏了，必须红")
+        expect(!SelfTest.indexedInRange(524, 521, 523), "比结束时还多 → 多出了磁盘上没有的，必须红")
+        expect(SelfTest.indexedInRange(7, 7, 7), "磁盘没变时退化成等式")
+
+        // ---------- 7p. 从子 agent 返回主会话 ----------
+        //
+        // 下钻到子 agent 之后左栏里没有任何对应项，返回的唯一依据就是主键结构：
+        // 子 agent 的主键是「父会话 uuid : agent 文件名」，主会话是裸 uuid。
+        // 这一段钉住的就是「谁有父会话」这个判断，它决定返回按钮出不出现。
+        print("\n[7p] 返回主会话")
+        expect(SessionHitGroup.parentId(of: "abc-123:agent-deadbeef") == "abc-123",
+               "子 agent → 父会话 id")
+        expect(SessionHitGroup.parentId(of: "abc-123") == nil,
+               "主会话没有父会话（按钮不该出现）")
+        // uuid 本身不含冒号，所以这个判据不会把主会话误判成子 agent
+        expect(!UUID().uuidString.contains(":"), "uuid 不含冒号（判据成立的前提）")
+        // agent 文件名里再出现冒号也只拆第一个 —— 父会话那半必须完整
+        expect(SessionHitGroup.parentId(of: "abc-123:agent:odd") == "abc-123",
+               "只按第一个冒号拆，父会话那半不被二次切断")
+        // 和 fileKey 的关系：对子 agent 两者相同，对主会话一个有值一个没有。
+        // 分成两个函数正是因为这点 —— 返回按钮要的是「有没有父会话」，
+        // fileKey 要的是「磁盘文件叫什么」，后者对主会话也永远有值。
+        expect(SessionHitGroup.fileKey(of: "abc-123") == "abc-123"
+                && SessionHitGroup.parentId(of: "abc-123") == nil,
+               "主会话：fileKey 有值而 parentId 为空（两者不可互相替代）")
+
+        // 返回之后要定位回派发点。目标**带着它所属的会话 id**，就是为了让
+        // 「残留」变成无害的 —— 没有这一层，返回的实现就得靠「异步加载一定
+        // 晚于同步赋值」这种一改就失效的顺序依赖。
+        let target = AppModel.RevealTarget(session: "main-1", subagent: "main-1:agent-a")
+        expect(AppModel.subagentToReveal(target: target, current: "main-1")
+                == "main-1:agent-a", "回到目标会话 → 定位到那个子 agent")
+        expect(AppModel.subagentToReveal(target: target, current: "main-2") == nil,
+               "换去了别的会话 → 目标残留也不触发")
+        expect(AppModel.subagentToReveal(target: target, current: nil) == nil,
+               "没有选中会话 → 不触发")
+        expect(AppModel.subagentToReveal(target: nil, current: "main-1") == nil,
+               "没有目标 → 不触发")
 
         // ---------- 7f. 有新输出时滚到底部 ----------
         //
@@ -925,6 +1032,10 @@ enum SelfTest {
 
         // ---------- 1. 全量索引 ----------
         print("\n[1] 全量索引 \(Indexer.defaultRoot.path)")
+        // 索引**之前**先数一次磁盘。这一档光索引就要四五分钟，期间活跃会话会
+        // 新开子 agent（实测一轮里磁盘上多出 2 个），所以索引后再数到的数字
+        // 已经不是索引时看到的那个了。下面的对账要用区间，就得有这个下界。
+        let diskBefore = countOnDisk()
         guard let first = try? indexer.indexAll(onProgress: { p in
             if p.scanned % 50 == 0 || p.scanned == p.total {
                 print("    \(p.scanned)/\(p.total) …")
@@ -951,13 +1062,27 @@ enum SelfTest {
         // 写死数量的护栏迟早会因为数据自然衰减而误报，那时人只会把它调低——
         // 护栏就废了。「索引到的 == 磁盘上有的」才是索引层真正要守的不变量。
         let disk = countOnDisk()
-        print("    磁盘: \(disk.sessions) 主会话 + \(disk.sidechains) 子 agent, \(disk.projects) 个项目目录")
-        expect(counts.sessions == disk.sessions,
-               "主会话全部入库（库 \(counts.sessions) / 磁盘 \(disk.sessions)）")
-        expect(counts.sidechains == disk.sidechains,
-               "子 agent 全部入库（库 \(counts.sidechains) / 磁盘 \(disk.sidechains)）")
-        expect(counts.projects == disk.projects,
-               "有会话的项目全部入库（库 \(counts.projects) / 磁盘 \(disk.projects)）")
+        print("    磁盘: \(disk.sessions) 主会话 + \(disk.sidechains) 子 agent, \(disk.projects) 个项目目录"
+              + (disk.sidechains != diskBefore.sidechains
+                 ? "（索引期间新增 \(disk.sidechains - diskBefore.sidechains) 个子 agent）" : ""))
+
+        // 对账用**区间**，不是等式。
+        //
+        // 「索引到的 == 磁盘上有的」是索引层真正要守的不变量，但这两个数不是
+        // 同一时刻取的：中间隔着四五分钟的索引。期间磁盘只会长（Claude Code
+        // 追加写，不会凭空少一个文件），所以索引遍历到的数量必然落在
+        // 「开始时的磁盘数」和「结束时的磁盘数」之间。
+        //
+        // 写成等式的代价是实打实的：一轮自检里有人新开了 2 个子 agent，
+        // 断言就红成「子 agent 全部入库（库 521 / 磁盘 523）」—— 看上去像索引
+        // 漏了两个，其实索引一个没漏。漏了的样子是库 < 开始时的磁盘数，
+        // 区间判据照样抓得住。
+        expect(indexedInRange(counts.sessions, diskBefore.sessions, disk.sessions),
+               "主会话全部入库（库 \(counts.sessions) / 磁盘 \(diskBefore.sessions)→\(disk.sessions)）")
+        expect(indexedInRange(counts.sidechains, diskBefore.sidechains, disk.sidechains),
+               "子 agent 全部入库（库 \(counts.sidechains) / 磁盘 \(diskBefore.sidechains)→\(disk.sidechains)）")
+        expect(indexedInRange(counts.projects, diskBefore.projects, disk.projects),
+               "有会话的项目全部入库（库 \(counts.projects) / 磁盘 \(diskBefore.projects)→\(disk.projects)）")
         // 正文块数只做「不为空」的下限，具体数量同样随数据变
         expect(counts.messages > counts.sessions,
                "正文块数多于会话数（\(counts.messages) 条）")
@@ -973,15 +1098,37 @@ enum SelfTest {
         let active = total - second.skipped
         print("    跳过 \(second.skipped)/\(total) 个文件，\(active) 个仍在写入，新增 \(second.newMessages) 条")
 
-        // 同时活跃的会话不会多：留 3 个的余量（本会话 + 可能并行的另一两个）
-        expect(active <= 3, "至多 3 个文件仍在写入（实际 \(active)）")
-        expect(second.newMessages < 100, "增量只带来少量新内容（实际 \(second.newMessages) 条）")
+        // 钉的是**比例**，不是活跃文件的个数。
+        //
+        // 原来写的是 `active <= 3`，注释还解释「本会话 + 可能并行的另一两个」——
+        // 那钉的是「此刻你开着几个 Claude 会话」，是环境事实，不是代码性质。
+        // 而且它和自检自己的时长耦合：这一档光索引就要四五分钟，期间任何一个
+        // 活跃会话都会写盘，跑得越久这个数越大。实测 5 个活跃文件就把它打红了，
+        // 可增量索引明明工作得好好的（848/853 跳过）。让自检时长决定自检成败，
+        // 是比不钉还糟的那种断言。
+        //
+        // 真正要钉的是「没变的文件会被跳过」。它失效时的样子是 skipped 塌到
+        // 很小甚至 0，比例判据一样抓得住，还不会被环境误伤。
+        let skipRatio = total > 0 ? Double(second.skipped) / Double(total) : 0
+        expect(skipRatio > 0.95,
+               "绝大多数文件被跳过（\(second.skipped)/\(total)，\(Int(skipRatio * 100))%）")
+        // 同理：新增条数也取决于自检跑了多久、期间谁在说话。
+        // 要钉的是「增量不会重新灌进一整轮语料」，所以也用比例。
+        expect(Double(second.newMessages) < Double(counts.messages) * 0.01,
+               "增量只带来少量新内容（\(second.newMessages) 条 / 已有 \(counts.messages) 条）")
 
         guard let counts2 = try? store.counts() else { print("❌ 统计失败"); return false }
         expect(counts2.messages == counts.messages + second.newMessages,
                "正文总数 = 首轮 + 增量（\(counts.messages)+\(second.newMessages) vs \(counts2.messages)）")
-        expect(counts2.sessions == counts.sessions && counts2.sidechains == counts.sidechains,
-               "重跑不产生重复会话")
+        // 同一个病的第三处。标签写的是「不产生重复」，判据却是「计数一字不差」——
+        // 于是自检期间新开的 2 个子 agent 把它打红成「重跑不产生重复会话」，
+        // 让人去查根本不存在的重复插入。会话 id 是主键，重复插入本来就进不来；
+        // 这里真正该守的是「只会多、不会少」，以及多出来的都有文件可依。
+        let grew = (counts2.sessions - counts.sessions) + (counts2.sidechains - counts.sidechains)
+        expect(counts2.sessions >= counts.sessions && counts2.sidechains >= counts.sidechains,
+               "重跑不丢会话（\(counts.sessions)+\(counts.sidechains) → \(counts2.sessions)+\(counts2.sidechains)）")
+        expect(grew <= active,
+               "新增的会话都来自这一轮没被跳过的文件（新增 \(grew) / 活跃 \(active)）")
 
         // 回归防护：增量索引只读文件尾部，标题行（在文件开头）不在这一批里。
         // 曾经因此把会话名覆盖成某条中间消息的正文。
@@ -1532,8 +1679,12 @@ enum SelfTest {
                 let md = Recover.markdown(sample)
                 expect(md.contains(sample.sessionId), "残卷里带会话 id")
                 expect(md.contains("残卷"), "残卷明确标注了不完整")
-                let missing = sample.entries.filter { !md.contains($0.text) }
-                expect(missing.isEmpty, "每条提问都出现在残卷里（缺 \(missing.count) 条）")
+                // 同样走游标 —— 这里条数少，但口径该和导出那条一致，
+                // 而且提问本来就是按时间正序的（上面刚断言过）
+                let gap = firstMissingInOrder(sample.entries.map(\.text), in: md)
+                expect(gap == nil,
+                       "每条提问都按顺序出现在残卷里"
+                       + (gap.map { "（第 \($0.index) 条起找不到：\($0.text)）" } ?? ""))
             }
         }
 
@@ -1575,8 +1726,10 @@ enum SelfTest {
             let convo = msgs.filter { $0.kind == "text" }
             let bodyBytes = msgs.reduce(0) { $0 + $1.text.count }
             expect(md.count > bodyBytes, "导出物容得下全部正文（\(md.count) > \(bodyBytes)）")
-            let missing = msgs.filter { !$0.text.isEmpty && !md.contains($0.text) }
-            expect(missing.isEmpty, "每条正文都原样出现，一条不漏（缺 \(missing.count) 条）")
+            let gap = firstMissingInOrder(msgs.map(\.text), in: md)
+            expect(gap == nil,
+                   "每条正文都按顺序原样出现，一条不漏"
+                   + (gap.map { "（第 \($0.index) 条起找不到：\($0.text)）" } ?? ""))
             if let longest = convo.max(by: { $0.text.count < $1.text.count }) {
                 expect(md.contains(longest.text),
                        "最长的一条（\(longest.text.count) 字）没被截断")
@@ -1658,6 +1811,28 @@ enum SelfTest {
             print("    \(sid.prefix(20))… → \(key.prefix(12))…")
             expect(path.contains(key), "拆出的 key 能在真实文件路径里找到")
             expect(!path.contains(sid), "合成主键本身不出现在路径里（所以必须拆）")
+        }
+
+        // 返回按钮指向的主会话必须真的在库里 —— 否则点回去是一片空白。
+        // 纯函数只能证明 id 拆得对，拆出来的东西存不存在只有语料能回答。
+        var mainIds = Set<String>()
+        if let stmt = try? store.prepare("SELECT id FROM sessions WHERE is_sidechain = 0") {
+            while stmt.step(), let id = stmt.text(0) { mainIds.insert(id) }
+        }
+        if let stmt = try? store.prepare("SELECT id FROM sessions WHERE is_sidechain = 1") {
+            var checked = 0, missing = 0, unsplittable = 0
+            while stmt.step(), let sid = stmt.text(0) {
+                guard let pid = SessionHitGroup.parentId(of: sid) else {
+                    unsplittable += 1
+                    continue
+                }
+                checked += 1
+                if !mainIds.contains(pid) { missing += 1 }
+            }
+            print("    \(checked) 个子 agent 的返回目标 → 缺 \(missing) 个")
+            expect(unsplittable == 0,
+                   "每个子 agent 的主键都能拆出父会话（拆不出 \(unsplittable) 个）")
+            expect(missing == 0, "返回按钮指向的主会话都在库里（缺 \(missing) 个）")
         }
 
         // ---------- 8b. 长正文截断 ----------
