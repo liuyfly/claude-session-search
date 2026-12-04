@@ -158,8 +158,13 @@ enum L {
     @MainActor static func hitCount(_ n: Int) -> String {
         t("\(n) 条命中", n == 1 ? "1 hit" : "\(n) hits")
     }
+    /// 会话列表元信息行里的条数。英文用 `msgs` 而不是 `messages`：这一行是
+    /// 「项目 · 时间 · 条数」三段挤一行，而 `5899 messages` 实测 83.8 pt，比
+    /// 同行最长的时间串 `Yesterday 10:07`（83.4 pt）还宽 —— 它才是把这行撑爆
+    /// 的大头。缩成 `msgs` 省 26.6 pt，且是通用缩写，不像把 `Yesterday` 缩成
+    /// `Yday` 那样生造一个要读者愣一下的词。中文「条」本来就短，不动。
     @MainActor static func messageCount(_ n: Int) -> String {
-        t("\(n) 条消息", n == 1 ? "1 message" : "\(n) messages")
+        t("\(n) 条消息", n == 1 ? "1 msg" : "\(n) msgs")
     }
     @MainActor static func plainCount(_ n: Int) -> String {
         t("\(n) 条", "\(n)")
