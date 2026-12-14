@@ -5,11 +5,25 @@ import Foundation
 /// 文件是**只追加**写入的，所以增量索引只需从上次的字节偏移量继续读。
 /// 唯一的陷阱是文件可能正在被写入 —— 末尾可能是半行 JSON，
 /// 因此只消费以换行符结尾的完整行，并把偏移量停在最后一个换行符之后。
+///
+/// ## 工具正文不截断
+///
+/// 这里原来把 `tool_use.input` / `tool_result.content` 截到 4 KB，理由写的是
+/// 「工具输出动辄几十 KB，全量索引意义不大且会让库膨胀」。两句话实测下来都不成立：
+///
+/// - **不是「动辄几十 KB」**：全量 318070 条工具消息里，超过 4 KB 的那些 P50 只有
+///   6.3 KB、P90 才 17.8 KB，最大一条 82.7 KB。**超过 200 KB 的一条都没有。**
+/// - **不是「膨胀」**：全量工具正文 478.3 MB，截到 4 KB 是 309.4 MB —— 省下 169 MB，
+///   代价是丢掉 19.4% 的可检索正文、19791 条消息带着个「…」尾巴。拿能不能搜到换
+///   三分之一个 G，不划算。
+///
+/// 4096 是 Phase 1 拍的保守值：那时候既没有「仅对话正文」筛选器压噪声，也没有上面
+/// 这组数。现在两样都有了，就没有再截的理由 —— 用户要搜的恰恰常是某次报错的尾巴，
+/// 而那正是被砍掉的部分。
+///
+/// 真要有一天冒出单条上百 MB 的工具输出（索引会肉眼可见地卡在那个文件上），再回来
+/// 加上限不迟；在那之前别为没发生的事提前付代价。自检 `[1t]` 盯着这件事。
 enum JSONLParser {
-
-    /// 单个 tool_use / tool_result 正文的截断上限（字节）。
-    /// 工具输出动辄几十 KB，全量索引意义不大且会让库膨胀。
-    static let toolTextLimit = 4096
 
     /// 从 `fromOffset` 开始增量解析一个 jsonl 文件。
     /// - Parameter startSeq: 已索引的消息条数，新消息的 seq 从这里往后排。
@@ -161,40 +175,30 @@ enum JSONLParser {
 
     /// tool_use.input 序列化成可搜索文本（保留中文，不转义 unicode）
     private static func jsonSummary(_ value: Any) -> String {
-        if let s = value as? String { return truncate(s) }
+        if let s = value as? String { return s }
         guard JSONSerialization.isValidJSONObject(value),
               let data = try? JSONSerialization.data(withJSONObject: value,
                                                      options: [.withoutEscapingSlashes]),
               let s = String(data: data, encoding: .utf8) else {
-            return truncate(String(describing: value))
+            return String(describing: value)
         }
-        return truncate(s)
+        return s
     }
 
     /// tool_result.content 可能是 String，也可能是 [{type:text,text:...}]
     private static func flattenToolResult(_ value: Any?) -> String {
         switch value {
         case let s as String:
-            return truncate(s)
+            return s
         case let blocks as [[String: Any]]:
             let texts = blocks.compactMap { block -> String? in
                 guard (block["type"] as? String) == "text" else { return nil }
                 return block["text"] as? String
             }
-            return truncate(texts.joined(separator: "\n"))
+            return texts.joined(separator: "\n")
         default:
             return ""
         }
     }
 
-    /// 按字节安全截断（不切断多字节字符）
-    private static func truncate(_ s: String) -> String {
-        guard s.utf8.count > toolTextLimit else { return s }
-        var end = s.utf8.index(s.utf8.startIndex, offsetBy: toolTextLimit)
-        // 回退到字符边界
-        while end > s.utf8.startIndex, String(s.utf8[s.utf8.startIndex..<end]) == nil {
-            end = s.utf8.index(before: end)
-        }
-        return (String(s.utf8[s.utf8.startIndex..<end]) ?? String(s.prefix(1500))) + "…"
-    }
 }

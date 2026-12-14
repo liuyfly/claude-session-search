@@ -1030,6 +1030,63 @@ enum SelfTest {
         }
         let indexer = Indexer(store: store)
 
+        // ---------- 1t. 工具正文不截断 ----------
+        //
+        // 直测契约本身：喂一条已知长度的超长 tool_result 和 tool_use 进解析器，
+        // 要求出来的正文**一个字节不少**。
+        //
+        // 故意不去数「库里有没有 4096 字节的消息」那种指纹 —— 那个口径是反的：
+        // 旧库里的截断残留会让它误报，而一条恰好 4 KB 的正常输出会让它漏报。
+        // 这里只跟解析器较真，不依赖语料、不依赖环境，也不依赖上一轮的库。
+        print("\n[1t] 工具正文不截断")
+        do {
+            // 首尾都不能是空白：`append` 会对所有正文 trim 一次（那是「正文两头
+            // 不留空白」这个**另一个**契约，由 guard !trimmed.isEmpty 兜着空消息）。
+            // 第一版这里结尾带了个空格，断言就以 499999 != 500000 失败了 —— 测的其实
+            // 是 trim，不是截断。拼接处用 `-` 不用空格，让这条断言只跟截断较真。
+            let huge = String(repeating: "错误日志-error-trace-x", count: 20_000)  // 约 400 KB
+            let tmp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("csstest-notrunc-\(UUID().uuidString).jsonl")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+
+            let line: (String) -> String = { body in
+                let msg: [String: Any] = ["role": "assistant", "content": [body == "u"
+                    ? ["type": "tool_use", "name": "Bash", "input": ["command": huge]]
+                    : ["type": "tool_result", "content": huge]]]
+                let row: [String: Any] = ["type": "assistant", "uuid": UUID().uuidString,
+                                          "timestamp": "2026-12-14T00:00:00.000Z", "message": msg]
+                let d = try! JSONSerialization.data(withJSONObject: row,
+                                                    options: [.withoutEscapingSlashes])
+                return String(data: d, encoding: .utf8)!
+            }
+            let text = line("u") + "\n" + line("r") + "\n"
+            try? text.write(to: tmp, atomically: true, encoding: .utf8)
+
+            let parsed = (try? JSONLParser.parse(path: tmp.path, fromOffset: 0, startSeq: 0))
+                ?? ParseResult()
+            let hugeBytes = huge.utf8.count
+            print("    投喂单条 \(hugeBytes / 1024) KB")
+
+            let result = parsed.messages.first { $0.kind == .toolResult }
+            expect(result != nil, "tool_result 被解析出来了")
+            if let r = result {
+                print("    tool_result 解析出 \(r.text.utf8.count / 1024) KB")
+                expect(r.text.utf8.count == hugeBytes,
+                       "tool_result 一个字节不少（\(r.text.utf8.count) == \(hugeBytes)）")
+                expect(!r.text.hasSuffix("…"), "没有被截断留下的省略号")
+            }
+
+            // tool_use 走的是 JSON 序列化那条路，和 tool_result 分开盯。
+            let use = parsed.messages.first { $0.kind == .toolUse }
+            expect(use != nil, "tool_use 被解析出来了")
+            if let u = use {
+                print("    tool_use   解析出 \(u.text.utf8.count / 1024) KB")
+                expect(u.text.utf8.count > hugeBytes,
+                       "tool_use 装得下整个入参（\(u.text.utf8.count) > \(hugeBytes)）")
+                expect(!u.text.hasSuffix("…"), "没有被截断留下的省略号")
+            }
+        }
+
         // ---------- 1. 全量索引 ----------
         print("\n[1] 全量索引 \(Indexer.defaultRoot.path)")
         // 索引**之前**先数一次磁盘。这一档光索引就要四五分钟，期间活跃会话会
