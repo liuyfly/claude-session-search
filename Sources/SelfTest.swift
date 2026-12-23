@@ -1426,6 +1426,93 @@ enum SelfTest {
         expect(!Indexer.basis(for: fake, cwd: "").isEmpty, "cwd 为空串时兜底名非空")
         expect(Indexer.basis(for: fake, cwd: "/a/b") == "/a/b", "有 cwd 时优先用 cwd")
 
+        // ---------- 7a2. 增量路径的项目显示名 ----------
+        //
+        // [7a] 断言的是「库里没有空名字」，但它跑在 `indexAll` 之后 ——
+        // 而写空名字的是**另一条路**：FSEvents 的 `indexPath`。
+        // app 启动时全量扫一遍，之后新出现的项目只会被 `indexPath` 收进来，
+        // 于是 [7a] 一直是绿的，侧栏却真的空着一行（实测 game-anything，
+        // app 连跑 8 天，期间新建的项目一直没名字）。
+        //
+        // 断言钉在原来漏掉的那条路径上：造一个全新的项目目录，**只调
+        // `indexPath`**，不碰 `indexAll`，看名字是不是当场就对。
+        // 用独立的库和独立的 root，不往自检主库里塞假项目。
+        print("\n[7a2] 增量路径的项目显示名")
+        do {
+            let sandbox = FileManager.default.temporaryDirectory
+                .appendingPathComponent("csstest-fsevents-\(UUID().uuidString)")
+            let fakeRoot = sandbox.appendingPathComponent("projects")
+            // 先把沙箱目录建出来 —— 库文件落在它下面，父目录不存在时
+            // sqlite3_open_v2 直接失败。第一版漏了这步，断言当场就红了。
+            try? FileManager.default.createDirectory(at: fakeRoot, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: sandbox) }
+
+            // 造一个项目目录 + 一条带 cwd 的用户消息，返回 jsonl 路径
+            let makeProject: (String, String) -> String? = { dirName, cwd in
+                let dir = fakeRoot.appendingPathComponent(dirName)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let file = dir.appendingPathComponent("\(UUID().uuidString).jsonl")
+                let row: [String: Any] = [
+                    "type": "user", "uuid": UUID().uuidString, "cwd": cwd,
+                    "timestamp": "2026-12-23T00:00:00.000Z",
+                    "message": ["role": "user", "content": "新项目的第一条消息"],
+                ]
+                guard let d = try? JSONSerialization.data(withJSONObject: row,
+                                                          options: [.withoutEscapingSlashes]),
+                      let text = String(data: d, encoding: .utf8) else { return nil }
+                try? (text + "\n").write(to: file, atomically: true, encoding: .utf8)
+                return file.path
+            }
+
+            let sandboxDB = sandbox.appendingPathComponent("fsevents.db").path
+            if let fsStore = try? Store(path: sandboxDB) {
+                let fsIndexer = Indexer(store: fsStore, root: fakeRoot)
+
+                let dirA = "-Users-x-work-alpha"
+                if let fileA = makeProject(dirA, "/Users/x/work/alpha") {
+                    _ = try? fsIndexer.indexPath(fileA)
+                    let metaA = (try? fsStore.projectMeta(dirName: dirA)) ?? nil
+                    expect(metaA != nil, "indexPath 建出了项目行")
+                    print("    新项目 → 名字『\(metaA?.displayName ?? "<无>")』 cwd=\(metaA?.cwd ?? "<无>")")
+                    expect(!(metaA?.displayName ?? "").isEmpty, "增量路径建的项目名字非空")
+                    expect(metaA?.displayName == "alpha", "名字取的是 cwd 的叶子目录")
+                    expect(metaA?.cwd == "/Users/x/work/alpha", "cwd 也一并落库")
+
+                    // 侧栏读的是 projects()（带会话数聚合），单独再走一遍它的口径
+                    let sidebar = (try? fsStore.projects()) ?? []
+                    expect(sidebar.count == 1, "侧栏能列出这个项目（\(sidebar.count) 行）")
+                    expect(!(sidebar.first?.displayName ?? "").isEmpty, "侧栏那一行有名字")
+                }
+
+                // 叶子名撞车：新项目得自己往上补一级，已有项目的名字不动
+                let dirB = "-Users-x-other-alpha"
+                if let fileB = makeProject(dirB, "/Users/x/other/alpha") {
+                    _ = try? fsIndexer.indexPath(fileB)
+                    let metaB = (try? fsStore.projectMeta(dirName: dirB)) ?? nil
+                    let metaA = (try? fsStore.projectMeta(dirName: dirA)) ?? nil
+                    print("    撞名 → 『\(metaA?.displayName ?? "")』 vs 『\(metaB?.displayName ?? "")』")
+                    expect(metaB?.displayName == "other/alpha", "撞名时新项目补一级父目录")
+                    expect(metaA?.displayName == "alpha", "已有项目的名字没被改掉")
+                }
+
+                // SQL 层的地板：就算调用方传空串，INSERT 也不能把空名字写进去。
+                // 这是最后一道防线 —— 将来再有第三条入口忘了起名，也兜得住。
+                let dirC = "-Users-x-no-name"
+                _ = try? fsStore.upsertProject(dirName: dirC, cwd: "", displayName: "")
+                let metaC = (try? fsStore.projectMeta(dirName: dirC)) ?? nil
+                expect(metaC?.displayName == dirC, "传空串时 INSERT 退到 dir_name（得到『\(metaC?.displayName ?? "<无>")』）")
+            } else {
+                expect(false, "沙箱数据库建得起来")
+            }
+        }
+
+        // 起名的冲突阶梯本身是纯函数，单独直测一遍
+        expect(Indexer.uniqueName(basis: "/a/b/c", taken: []) == "c", "没冲突时用叶子名")
+        expect(Indexer.uniqueName(basis: "/a/b/c", taken: ["c"]) == "b/c", "冲突一次补一级")
+        expect(Indexer.uniqueName(basis: "/a/b/c", taken: ["c", "b/c"]) == "a/b/c", "冲突两次补两级")
+        expect(Indexer.uniqueName(basis: "/a/b/c", taken: ["c", "b/c", "a/b/c"]) == "/a/b/c",
+               "补到头还冲突就退回完整路径")
+
         // ---------- 7b. 会话带上所属项目 ----------
         // 四个构造点各写一遍 SQL，列序号错一位就会静默取到别的字段。
         // projectId 用来判断「切项目后选中的会话是否还在范围内」，错了会把人踢走。

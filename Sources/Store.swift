@@ -226,9 +226,17 @@ final class Store {
 
     // MARK: - 写入
 
+    /// 空串表示「这次不知道，保留库里已有的值」—— 增量索引走的就是这条，
+    /// 它拿不到全局信息、也不该为算个名字去重扫一遍 jsonl。
+    ///
+    /// INSERT 那一路**必须自己兜底**：冲突分支的 `CASE` 只在行已存在时生效，
+    /// 项目第一次出现时走的是 INSERT，空串会原样落库，侧栏那一行就是空白。
+    /// 实测踩到过（game-anything：app 跑着的时候新建的项目，只被 FSEvents
+    /// 收进来，显示名一直空着）。退到 dir_name 丑，但至少认得出是哪个项目。
     func upsertProject(dirName: String, cwd: String, displayName: String) throws -> Int64 {
         let stmt = try prepare("""
-        INSERT INTO projects(dir_name, cwd, display_name) VALUES(?1, ?2, ?3)
+        INSERT INTO projects(dir_name, cwd, display_name)
+        VALUES(?1, ?2, CASE WHEN ?3 <> '' THEN ?3 ELSE ?1 END)
         ON CONFLICT(dir_name) DO UPDATE SET
           cwd = CASE WHEN excluded.cwd <> '' THEN excluded.cwd ELSE projects.cwd END,
           display_name = CASE WHEN excluded.display_name <> '' THEN excluded.display_name ELSE projects.display_name END
@@ -237,6 +245,25 @@ final class Store {
         stmt.bind(1, dirName).bind(2, cwd).bind(3, displayName)
         guard stmt.step() else { throw StoreError.sql("upsertProject", "无返回 id") }
         return stmt.int64(0)
+    }
+
+    /// 单个项目的 cwd / 显示名，按唯一索引 dir_name 查一行。
+    ///
+    /// 给增量索引用来判断「这个项目要不要补元信息」。走 `projects()` 也能拿到，
+    /// 但那个查询带会话数聚合，而增量索引是每个变更文件都要调一次的热路径。
+    func projectMeta(dirName: String) throws -> (cwd: String, displayName: String)? {
+        let stmt = try prepare("SELECT cwd, display_name FROM projects WHERE dir_name = ?1")
+        stmt.bind(1, dirName)
+        guard stmt.step() else { return nil }
+        return (stmt.text(0) ?? "", stmt.text(1) ?? "")
+    }
+
+    /// 全部项目的 dir_name → display_name，用来给新项目起个不撞车的名字。
+    func projectNames() throws -> [String: String] {
+        let stmt = try prepare("SELECT dir_name, display_name FROM projects")
+        var out: [String: String] = [:]
+        while stmt.step() { out[stmt.text(0) ?? ""] = stmt.text(1) ?? "" }
+        return out
     }
 
     /// 已索引到的位置。返回 nil 表示这个会话还没入库。

@@ -189,9 +189,24 @@ final class Indexer {
         let isSubagent = parts.contains("subagents")
         let parent: String? = isSubagent ? parts[projectsIdx + 2] : nil
 
-        let pid = try store.upsertProject(dirName: projectDir.lastPathComponent,
-                                          cwd: firstCwd(in: projectDir) ?? "",
-                                          displayName: "")
+        // 项目元信息只在缺的时候才算。
+        //
+        // 这里原来无条件传 `displayName: ""` —— 冲突分支的 CASE 会保留旧值，
+        // 所以项目早就在库里时看不出问题；但项目**第一次出现**时走的是 INSERT，
+        // 空串原样落库，侧栏那一行就空着，直到下次启动跑全量索引才补上。
+        // 实测复现：app 连跑 8 天，期间新建的 game-anything 一直没有名字。
+        //
+        // 顺带把 `firstCwd` 也一起圈进来 —— 它最多要扫 8 MB 才找得到 cwd，
+        // 而这个函数是每个变更文件都会调一次的热路径，没理由每次都扫。
+        let dirName = projectDir.lastPathComponent
+        let known = (try? store.projectMeta(dirName: dirName)) ?? nil
+        var cwd = ""
+        var displayName = ""
+        if known == nil || known!.cwd.isEmpty || known!.displayName.isEmpty {
+            cwd = firstCwd(in: projectDir) ?? ""
+            displayName = nameForNewProject(projectDir, cwd: cwd)
+        }
+        let pid = try store.upsertProject(dirName: dirName, cwd: cwd, displayName: displayName)
         let sid = Self.sessionId(for: file, parent: parent)
         return try indexFile(file, sessionId: sid, projectId: pid, parentSessionId: parent)
     }
@@ -285,6 +300,28 @@ final class Indexer {
         return result
     }
 
+    /// 给增量索引新发现的项目起名。
+    ///
+    /// 和 `disambiguate` 不是一回事：那个一次看到全部项目，可以让冲突双方
+    /// 一起往上补一级；这里只能看到**新来的这一个**，所以只让新项目让路，
+    /// 已有项目的名字不动。结果是「tlp-admin-backend」和
+    /// 「github_dev/tlp-admin-backend」这种不对称的一对 —— 不好看，但不歧义。
+    /// 下次启动跑全量索引时 `disambiguate` 会把两边一起归一。
+    func nameForNewProject(_ dir: URL, cwd: String) -> String {
+        let others = ((try? store.projectNames()) ?? [:]).filter { $0.key != dir.lastPathComponent }
+        return Self.uniqueName(basis: Self.basis(for: dir, cwd: cwd), taken: Set(others.values))
+    }
+
+    /// 从路径尾部逐级往上取，直到不和 `taken` 里任何一个撞名。
+    /// 四级都撞就用完整路径 —— 和 `disambiguate` 的兜底保持一致。
+    static func uniqueName(basis: String, taken: Set<String>) -> String {
+        for depth in 1...4 {
+            let name = Self.tailPath(basis, depth: depth)
+            if !taken.contains(name) { return name }
+        }
+        return basis
+    }
+
     /// 拿什么来起名。
     ///
     /// 取不到 cwd 时**不能返回空串** —— 调用方存的是 `firstCwd(...) ?? ""`，
@@ -301,7 +338,7 @@ final class Indexer {
         return flat.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
     }
 
-    private static func tailPath(_ path: String, depth: Int) -> String {
+    static func tailPath(_ path: String, depth: Int) -> String {
         let parts = path.split(separator: "/").map(String.init)
         guard !parts.isEmpty else { return path }
         return parts.suffix(depth).joined(separator: "/")
